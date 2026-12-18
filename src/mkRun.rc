@@ -3,8 +3,8 @@
 1 ICON "mkRun.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,1,0
- PRODUCTVERSION 1,0,1,0
+ FILEVERSION 1,0,5,0
+ PRODUCTVERSION 1,0,5,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -16,11 +16,11 @@ BEGIN
         BLOCK "041204b0"
         BEGIN
             VALUE "FileDescription", "mkRun"
-            VALUE "FileVersion", "1.0.1"
+            VALUE "FileVersion", "1.0.5"
             VALUE "InternalName", "mkRun"
             VALUE "OriginalFilename", "mkRun.exe"
             VALUE "ProductName", "mkRun"
-            VALUE "ProductVersion", "1.0.1"
+            VALUE "ProductVersion", "1.0.5"
         END
     END
     BLOCK "VarFileInfo"

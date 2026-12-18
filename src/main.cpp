@@ -41,8 +41,8 @@ static void AddTray() {
 
 void ShowCtxMenu(HWND owner) {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, IDM_HOTKEYS, Tr(L"메뉴 핫키 지정", L"Menu Hotkeys"));
-    AppendMenuW(menu, MF_STRING, IDM_ADDKW, Tr(L"키워드 추가", L"Add Keyword"));
+    AppendMenuW(menu, MF_STRING, IDM_HOTKEYS, Tr(L"메뉴 핫키", L"Menu Hotkeys"));
+    AppendMenuW(menu, MF_STRING, IDM_ADDKW, Tr(L"키워드", L"Keywords"));
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, Tr(L"설정", L"Settings"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, Tr(L"종료", L"Exit"));

@@ -16,7 +16,7 @@ struct HRow { Node* node; Node* parent; int depth; };
 static std::vector<HRow> g_hrows;
 static std::vector<HWND> g_pages[4];
 static std::vector<HWND> g_catGeneral, g_catAppearance;
-static HWND g_hTab, g_lvHot, g_edHName, g_edHKey, g_edHCmd, g_lvKw, g_edKwK, g_edKwC;
+static HWND g_hTab, g_lvHot, g_lvKw;
 static HWND g_chkStart, g_chkShowFav, g_edHotkey, g_edMenuHotkey, g_edFavHotkey;
 static HWND g_lbCat, g_btnBorderClr, g_btnBgClr, g_btnLangKo, g_btnLangEn;
 static bool g_keepWork = false;
@@ -29,10 +29,6 @@ static bool g_inlineBusy = false;
 static bool g_refreshing = false;
 static int g_dragRow = -1, g_dropRow = -1;
 static HWND g_dragLv = nullptr;
-static const UINT_PTR IDT_FLASH = 1;
-static bool g_flashName = false, g_flashCmd = false;
-static int g_flashCount = 0;
-static HBRUSH g_flashBrush = nullptr;
 static std::unordered_map<std::wstring, std::wstring> g_origHotkeys;
 
 static void CaptureOrigRec(const Node& n) {
@@ -48,7 +44,8 @@ static void CaptureOrigHotkeys(const Node& root) {
 static bool IsHotkeyChanged(const Node* n) {
     if (!n) return false;
     auto it = g_origHotkeys.find(n->id);
-    return it == g_origHotkeys.end() || it->second != n->hotkey;
+    if (it == g_origHotkeys.end()) return false;  // 새로 추가한 항목은 강조하지 않음
+    return it->second != n->hotkey;               // 저장돼 있던 핫키와 달라졌을 때만 강조
 }
 
 // 즐겨찾기 상태 이미지 리스트 생성 (state 1: 미등록 투명, state 2: 금색 별 ★)
@@ -119,7 +116,9 @@ static void AddCol(HWND lv, int idx, const wchar_t* t, int w) {
     c.cx = S(w);
     ListView_InsertColumn(lv, idx, &c);
 }
-static void CloseInlineEdit(bool commit);
+static bool CloseInlineEdit(bool commit);
+static void StartInlineEdit(HWND lv, int row, int col);
+static void DropFilesOnList(HWND lv, HDROP hDrop);
 
 static void SwitchCat(int cat) {
     for (HWND c : g_catGeneral) ShowWindow(c, cat == 0 ? SW_SHOW : SW_HIDE);
@@ -136,23 +135,6 @@ static void SwitchTab(int t) {
     }
 }
 
-// --- 명령 입력칸 파일/폴더 드래그앤드롭 서브클래스 -------------------------------
-static LRESULT CALLBACK CmdDropEditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
-    if (m == WM_DROPFILES) {
-        HDROP hDrop = (HDROP)w;
-        wchar_t path[MAX_PATH] = {};
-        if (IsWindowEnabled(h) && DragQueryFileW(hDrop, 0, path, MAX_PATH)) {
-            SetWindowTextW(h, path);
-            int len = GetWindowTextLengthW(h);
-            SendMessageW(h, EM_SETSEL, len, len);
-            SetFocus(h);
-        }
-        DragFinish(hDrop);
-        return 0;
-    }
-    return DefSubclassProc(h, m, w, l);
-}
-
 // --- 숫자 핫키 탭 -------------------------------------------------------------
 static void Flatten(Node& parent, int depth) {
     for (auto& c : parent.children) {
@@ -162,22 +144,16 @@ static void Flatten(Node& parent, int depth) {
 }
 static int HotSel() { return ListView_GetNextItem(g_lvHot, -1, LVNI_SELECTED); }
 
-static void LoadHotEdits() {
-    int i = HotSel();
-    if (i < 0 || i >= (int)g_hrows.size()) {
-        SetWindowTextW(g_edHName, L""); SetWindowTextW(g_edHKey, L""); SetWindowTextW(g_edHCmd, L"");
-        EnableWindow(g_edHCmd, TRUE);
-        return;
-    }
-    Node* n = g_hrows[i].node;
-    SetWindowTextW(g_edHName, n->name.c_str());
-    SetWindowTextW(g_edHKey, n->hotkey.c_str());
-    SetWindowTextW(g_edHCmd, n->command.c_str());
-    EnableWindow(g_edHCmd, n->folder ? FALSE : TRUE);  // 폴더는 명령 입력 불가
+static void RestoreListScroll(HWND lv, int topIdx, int count) {
+    if (topIdx <= 0 || count <= 0) return;
+    RECT r0 = {};
+    if (ListView_GetItemRect(lv, 0, &r0, LVIR_BOUNDS) && r0.bottom > r0.top)
+        ListView_Scroll(lv, 0, std::min(topIdx, count - 1) * (r0.bottom - r0.top));
 }
 
 static void RefreshHot(const std::wstring& selId) {
     g_refreshing = true;
+    int topIdx = ListView_GetTopIndex(g_lvHot);
     SendMessageW(g_lvHot, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g_lvHot);
     g_hrows.clear();
@@ -199,13 +175,13 @@ static void RefreshHot(const std::wstring& selId) {
         ListView_SetItemText(g_lvHot, i, 2, const_cast<wchar_t*>(n->command.c_str()));
         if (!selId.empty() && n->id == selId) sel = i;
     }
+    RestoreListScroll(g_lvHot, topIdx, (int)g_hrows.size());
     if (sel >= 0) {
         ListView_SetItemState(g_lvHot, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_EnsureVisible(g_lvHot, sel, FALSE);
     }
     SendMessageW(g_lvHot, WM_SETREDRAW, TRUE, 0);
     g_refreshing = false;
-    LoadHotEdits();
 }
 
 static void ToggleHotFav() {
@@ -239,16 +215,6 @@ static std::wstring AutoHotkey(Node* parent) {
     return L"";
 }
 
-static void StartEmptyFlash(bool nameEmpty, bool cmdEmpty) {
-    g_flashName = nameEmpty;
-    g_flashCmd = cmdEmpty;
-    g_flashCount = 6;
-    if (!g_flashBrush) g_flashBrush = CreateSolidBrush(RGB(255, 190, 190));
-    SetTimer(g_hSettings, IDT_FLASH, 120, nullptr);
-    if (g_flashName) InvalidateRect(g_edHName, nullptr, TRUE);
-    if (g_flashCmd) InvalidateRect(g_edHCmd, nullptr, TRUE);
-}
-
 static wchar_t NextHotkeyChar(wchar_t c) {
     if (c >= L'0' && c <= L'8') return (wchar_t)(c + 1);
     if (c == L'9') return L'a';
@@ -278,69 +244,72 @@ static void ShiftHotkeyConflict(Node* parent, const std::wstring& hk, Node* owne
     }
 }
 
-static void AddHot(bool folder) {
-    std::wstring name = Trim(GetText(g_edHName));
-    std::wstring hk = Trim(GetText(g_edHKey));
-    std::wstring cmd = Trim(GetText(g_edHCmd));
-    bool badName = name.empty();
-    bool badCmd = !folder && cmd.empty();
-    if (badName || badCmd) {
-        StartEmptyFlash(badName, badCmd);
-        SetFocus(badName ? g_edHName : g_edHCmd);
-        return;
-    }
+static int IndexInParent(const Node* parent, const Node* n) {
+    for (int i = 0; i < (int)parent->children.size(); i++)
+        if (&parent->children[i] == n) return i;
+    return -1;
+}
 
-    int i = HotSel();
-    Node* parent = &g_work.root;
-    if (i >= 0 && i < (int)g_hrows.size()) {
-        Node* sel = g_hrows[i].node;
-        if (sel->folder) { parent = sel; sel->expanded = true; }
-        else parent = g_hrows[i].parent;
+// 바로 위 항목의 핫키 다음 키부터 순서대로 훑어 같은 뎁스에서 겹치지 않는 첫 키를 반환 (없으면 빈 문자열)
+static std::wstring NextFreeHotkeyAfter(Node* parent, const std::wstring& above) {
+    if (above.size() != 1) return L"";
+    wchar_t c = above[0];
+    for (int guard = 0; guard < 64; guard++) {
+        c = NextHotkeyChar(c);
+        if (!c) return L"";
+        std::wstring t(1, c);
+        if (!HotkeyUsed(parent, t, nullptr)) return t;
     }
+    return L"";
+}
 
+// 선택/드롭된 행 기준 삽입 위치: 폴더 → 그 하위 맨 끝, 항목 → 같은 레벨 바로 아래, 행 없음 → 최상위 맨 끝
+static void HotTargetFromRow(int row, Node*& parent, int& pos) {
+    parent = &g_work.root;
+    pos = (int)g_work.root.children.size();
+    if (row >= 0 && row < (int)g_hrows.size()) {
+        Node* sel = g_hrows[row].node;
+        if (sel->folder) {
+            parent = sel;
+            sel->expanded = true;
+            pos = (int)sel->children.size();
+        } else {
+            parent = g_hrows[row].parent;
+            pos = IndexInParent(parent, sel) + 1;
+        }
+    }
+}
+
+// 노드 삽입: 핫키는 위 항목의 다음 키(겹치면 건너뜀)로 배정. 사용 가능한 핫키가 없으면 false
+static bool InsertHotNode(Node* parent, int pos, bool folder, const std::wstring& name, const std::wstring& cmd, std::wstring& newId) {
+    std::wstring hk;
+    if (pos > 0) hk = NextFreeHotkeyAfter(parent, parent->children[pos - 1].hotkey);
+    if (hk.empty()) hk = AutoHotkey(parent);
     if (hk.empty()) {
-        hk = AutoHotkey(parent);
-        if (hk.empty()) {
-            MessageBoxW(g_hSettings, L"이 뎁스에는 더 이상 추가할 수 없습니다. (사용 가능한 핫키 없음)", L"mkRun", MB_OK | MB_ICONINFORMATION);
-            return;
-        }
-    } else {
-        if (hk.size() != 1 || iswspace(hk[0])) {
-            MessageBoxW(g_hSettings, L"핫키는 공백이 아닌 한 글자여야 합니다.", L"mkRun", MB_OK | MB_ICONWARNING);
-            return;
-        }
+        MessageBoxW(g_hSettings, L"이 뎁스에는 더 이상 추가할 수 없습니다. (사용 가능한 핫키 없음)", L"mkRun", MB_OK | MB_ICONINFORMATION);
+        return false;
     }
-
     Node n;
     n.id = NewId();
     n.folder = folder;
     n.hotkey = hk;
     n.name = name;
-    n.command = folder ? L"" : cmd;
-    parent->children.push_back(n);
-    ShiftHotkeyConflict(parent, hk, &parent->children.back());
-    RefreshHot(n.id);
-    SetFocus(g_edHName);
-    SendMessageW(g_edHName, EM_SETSEL, 0, -1);
+    n.command = folder ? std::wstring() : cmd;
+    parent->children.insert(parent->children.begin() + pos, n);
+    newId = n.id;
+    return true;
 }
 
-static void ApplyHot() {
-    int i = HotSel();
-    if (i < 0 || i >= (int)g_hrows.size()) return;
-    HRow r = g_hrows[i];
-    std::wstring name = Trim(GetText(g_edHName)), hk = Trim(GetText(g_edHKey)), cmd = Trim(GetText(g_edHCmd));
-    if (name.empty()) { MessageBoxW(g_hSettings, L"이름을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING); return; }
-    if (hk.size() != 1 || iswspace(hk[0])) {
-        MessageBoxW(g_hSettings, L"핫키는 공백이 아닌 한 글자여야 합니다.", L"mkRun", MB_OK | MB_ICONWARNING); return;
-    }
-    if (!r.node->folder && cmd.empty()) {
-        MessageBoxW(g_hSettings, L"명령을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING); return;
-    }
-    r.node->name = name;
-    r.node->hotkey = hk;
-    ShiftHotkeyConflict(r.parent, hk, r.node);
-    if (!r.node->folder) r.node->command = cmd;
-    RefreshHot(r.node->id);
+// 항목/폴더 추가: 이름 "New", 명령은 비움 → 바로 이름 편집
+static void AddHot(bool folder) {
+    CloseInlineEdit(true);
+    Node* parent;
+    int pos;
+    std::wstring id;
+    HotTargetFromRow(HotSel(), parent, pos);
+    if (!InsertHotNode(parent, pos, folder, L"New", L"", id)) return;
+    RefreshHot(id);
+    StartInlineEdit(g_lvHot, HotSel(), 0);
 }
 
 static void DelHot() {
@@ -366,14 +335,10 @@ static void ToggleHot(int i, int forceState /*-1 토글, 0 접기, 1 펼치기*/
 
 // --- 키워드 탭 ----------------------------------------------------------------
 static int KwSel() { return ListView_GetNextItem(g_lvKw, -1, LVNI_SELECTED); }
-static void LoadKwEdits() {
-    int i = KwSel();
-    if (i < 0 || i >= (int)g_work.keywords.size()) { SetWindowTextW(g_edKwK, L""); SetWindowTextW(g_edKwC, L""); return; }
-    SetWindowTextW(g_edKwK, g_work.keywords[i].keyword.c_str());
-    SetWindowTextW(g_edKwC, g_work.keywords[i].command.c_str());
-}
 static void RefreshKw(int sel) {
     g_refreshing = true;
+    int topIdx = ListView_GetTopIndex(g_lvKw);
+    SendMessageW(g_lvKw, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g_lvKw);
     for (int i = 0; i < (int)g_work.keywords.size(); i++) {
         LVITEMW it = {};
@@ -385,10 +350,13 @@ static void RefreshKw(int sel) {
         ListView_InsertItem(g_lvKw, &it);
         ListView_SetItemText(g_lvKw, i, 1, const_cast<wchar_t*>(g_work.keywords[i].command.c_str()));
     }
-    if (sel >= 0 && sel < (int)g_work.keywords.size())
+    RestoreListScroll(g_lvKw, topIdx, (int)g_work.keywords.size());
+    if (sel >= 0 && sel < (int)g_work.keywords.size()) {
         ListView_SetItemState(g_lvKw, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(g_lvKw, sel, FALSE);
+    }
+    SendMessageW(g_lvKw, WM_SETREDRAW, TRUE, 0);
     g_refreshing = false;
-    LoadKwEdits();
 }
 static void ToggleKwFav() {
     int i = KwSel();
@@ -396,35 +364,33 @@ static void ToggleKwFav() {
     g_work.keywords[i].favorite = !g_work.keywords[i].favorite;
     ListView_SetItemState(g_lvKw, i, INDEXTOSTATEIMAGEMASK(g_work.keywords[i].favorite ? 2 : 1), LVIS_STATEIMAGEMASK);
 }
-static bool ReadKwInput(std::wstring& k, std::wstring& c) {
-    k = Trim(GetText(g_edKwK));
-    c = Trim(GetText(g_edKwC));
-    if (k.empty() || c.empty()) {
-        MessageBoxW(g_hSettings, L"키워드와 명령을 모두 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING);
+// 이미 있는 키워드(대소문자 무시)와 겹치면 뒤에 숫자(2, 3, ...)를 붙여 구분 (except: 검사에서 제외할 자기 자신의 행)
+static std::wstring UniqueKeyword(const std::wstring& base, int except = -1) {
+    auto used = [except](const std::wstring& k) {
+        std::wstring lk = ToLower(k);
+        for (int i = 0; i < (int)g_work.keywords.size(); i++)
+            if (i != except && ToLower(g_work.keywords[i].keyword) == lk) return true;
         return false;
+    };
+    if (!used(base)) return base;
+    for (int i = 2; i < 10000; i++) {
+        std::wstring c = base + std::to_wstring(i);
+        if (!used(c)) return c;
     }
-    if (k[0] >= L'0' && k[0] <= L'9') {
-        MessageBoxW(g_hSettings, L"키워드의 첫 글자는 숫자로 시작할 수 없습니다.\n(숫자 0으로 시작하면 핫키 모드로 동작합니다.)", L"mkRun", MB_OK | MB_ICONWARNING);
-        return false;
-    }
-    return true;
+    return base;
 }
+
+// 키워드 추가: 키워드 "New", 명령 비움 → 선택 항목 바로 아래에 넣고 바로 키워드 칸 편집
 static void AddKw() {
-    std::wstring k, c;
-    if (!ReadKwInput(k, c)) return;
-    g_work.keywords.push_back({k, c, false});
-    RefreshKw((int)g_work.keywords.size() - 1);
-    SetWindowTextW(g_edKwK, L""); SetWindowTextW(g_edKwC, L"");
-    SetFocus(g_edKwK);
-}
-static void ModKw() {
+    CloseInlineEdit(true);
     int i = KwSel();
-    if (i < 0) return;
-    std::wstring k, c;
-    if (!ReadKwInput(k, c)) return;
-    bool fav = g_work.keywords[i].favorite;
-    g_work.keywords[i] = {k, c, fav};
-    RefreshKw(i);
+    int n = (int)g_work.keywords.size();
+    int pos = (i >= 0 && i < n) ? i + 1 : n;
+    Keyword k;
+    k.keyword = UniqueKeyword(L"New");
+    g_work.keywords.insert(g_work.keywords.begin() + pos, k);
+    RefreshKw(pos);
+    StartInlineEdit(g_lvKw, pos, 0);
 }
 static void DelKw() {
     int i = KwSel();
@@ -434,9 +400,10 @@ static void DelKw() {
 }
 
 // --- 리스트뷰 인라인 직접 수정 --------------------------------------------------
-static void CloseInlineEdit(bool commit) {
-    if (!g_edInline || g_inlineBusy) return;
+static bool CloseInlineEdit(bool commit) {
+    if (!g_edInline || g_inlineBusy) return true;
     g_inlineBusy = true;
+    bool ok = true;
     HWND ed = g_edInline, lv = g_inlineLv;
     int row = g_inlineRow, col = g_inlineCol;
     std::wstring val = Trim(GetText(ed));
@@ -447,35 +414,51 @@ static void CloseInlineEdit(bool commit) {
         if (lv == g_lvHot && row >= 0 && row < (int)g_hrows.size()) {
             HRow r = g_hrows[row];
             if (col == 0) {
-                if (val.empty()) MessageBoxW(g_hSettings, L"이름을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING);
+                if (val.empty()) { MessageBoxW(g_hSettings, L"이름을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING); ok = false; }
                 else { r.node->name = val; RefreshHot(r.node->id); }
             } else if (col == 1) {
-                if (val.size() != 1 || iswspace(val[0]))
+                if (val.size() != 1 || iswspace(val[0])) {
                     MessageBoxW(g_hSettings, L"핫키는 공백이 아닌 한 글자여야 합니다.", L"mkRun", MB_OK | MB_ICONWARNING);
-                else { r.node->hotkey = val; ShiftHotkeyConflict(r.parent, val, r.node); RefreshHot(r.node->id); }
+                    ok = false;
+                } else { r.node->hotkey = val; ShiftHotkeyConflict(r.parent, val, r.node); RefreshHot(r.node->id); }
             } else if (col == 2 && !r.node->folder) {
-                if (val.empty()) MessageBoxW(g_hSettings, L"명령을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING);
-                else { r.node->command = val; RefreshHot(r.node->id); }
+                if (val.empty()) {
+                    if (!r.node->command.empty()) { MessageBoxW(g_hSettings, L"명령을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING); ok = false; }
+                } else { r.node->command = val; RefreshHot(r.node->id); }
             }
         } else if (lv == g_lvKw && row >= 0 && row < (int)g_work.keywords.size()) {
             if (col == 0) {
-                if (val.empty()) MessageBoxW(g_hSettings, L"키워드를 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING);
-                else if (val[0] >= L'0' && val[0] <= L'9')
+                if (val.empty()) { MessageBoxW(g_hSettings, L"키워드를 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING); ok = false; }
+                else if (val[0] >= L'0' && val[0] <= L'9') {
                     MessageBoxW(g_hSettings, L"키워드의 첫 글자는 숫자로 시작할 수 없습니다.\n(숫자 0으로 시작하면 핫키 모드로 동작합니다.)", L"mkRun", MB_OK | MB_ICONWARNING);
-                else { g_work.keywords[row].keyword = val; RefreshKw(row); }
+                    ok = false;
+                } else { g_work.keywords[row].keyword = UniqueKeyword(val, row); RefreshKw(row); }
             } else if (col == 1) {
-                if (val.empty()) MessageBoxW(g_hSettings, L"명령을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING);
-                else { g_work.keywords[row].command = val; RefreshKw(row); }
+                if (val.empty()) {
+                    if (!g_work.keywords[row].command.empty()) { MessageBoxW(g_hSettings, L"명령을 입력하세요.", L"mkRun", MB_OK | MB_ICONWARNING); ok = false; }
+                } else { g_work.keywords[row].command = val; RefreshKw(row); }
             }
         }
     }
     g_inlineBusy = false;
+    return ok;
 }
 
 static LRESULT CALLBACK InlineEditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     switch (m) {
     case WM_GETDLGCODE: return DLGC_WANTALLKEYS;
     case WM_KEYDOWN:
+        if (w == VK_TAB) {  // Tab / Shift+Tab: 같은 행의 다음/이전 칸으로 이어서 편집
+            HWND lv = g_inlineLv;
+            int row = g_inlineRow, col = g_inlineCol;
+            int last = (lv == g_lvHot) ? 2 : 1;
+            if (lv == g_lvHot && row >= 0 && row < (int)g_hrows.size() && g_hrows[row].node->folder) last = 1;  // 폴더는 명령 칸 없음
+            int next = col + ((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
+            bool ok = CloseInlineEdit(true);
+            if (ok && lv && next >= 0 && next <= last) StartInlineEdit(lv, row, next);
+            else if (lv) SetFocus(lv);
+            return 0;
+        }
         if (w == VK_RETURN) {
             HWND lv = g_inlineLv;
             CloseInlineEdit(true);
@@ -490,6 +473,7 @@ static LRESULT CALLBACK InlineEditProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_
         }
         break;
     case WM_CHAR:
+        if (w == VK_TAB) return 0;
         if (g_inlineLv == g_lvHot && g_inlineCol == 1 && w >= 32 && w != 127) {
             wchar_t ch = (wchar_t)w;
             if (ch == L' ') { MessageBeep(MB_OK); return 0; }
@@ -584,6 +568,7 @@ static void EndDrag(bool commit) {
 }
 
 static LRESULT CALLBACK LvScrollProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_DROPFILES) { DropFilesOnList(h, (HDROP)w); return 0; }
     if ((m == WM_VSCROLL || m == WM_HSCROLL || m == WM_MOUSEWHEEL) && g_edInline && g_inlineLv == h)
         CloseInlineEdit(true);
     if (g_dragLv == h && g_dragRow >= 0) {
@@ -634,6 +619,121 @@ static void StartInlineEdit(HWND lv, int row, int col) {
     SetWindowSubclass(g_edInline, InlineEditProc, 3, 0);
     SetFocus(g_edInline);
     SendMessageW(g_edInline, EM_SETSEL, 0, -1);
+}
+
+// --- 파일/폴더를 목록에 끌어다 놓아 항목 추가 ----------------------------------------
+static std::wstring BaseNameNoExt(const std::wstring& path) {
+    std::wstring p = path;
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    size_t sl = p.find_last_of(L"\\/");
+    std::wstring name = (sl == std::wstring::npos) ? p : p.substr(sl + 1);
+    if (name.empty()) return path;  // 드라이브 루트 등
+    DWORD a = GetFileAttributesW(path.c_str());
+    bool isDir = (a != INVALID_FILE_ATTRIBUTES) && (a & FILE_ATTRIBUTE_DIRECTORY);
+    if (!isDir) {
+        size_t dot = name.find_last_of(L'.');
+        if (dot != std::wstring::npos && dot > 0) name.resize(dot);
+    }
+    return name;
+}
+
+static void DropFilesOnList(HWND lv, HDROP hDrop) {
+    CloseInlineEdit(true);
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    POINT pt = {};
+    DragQueryPoint(hDrop, &pt);
+    std::vector<std::wstring> paths;
+    for (UINT i = 0; i < count; i++) {
+        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        std::wstring p(len + 1, L'\0');
+        DragQueryFileW(hDrop, i, &p[0], len + 1);
+        p.resize(len);
+        if (!p.empty()) paths.push_back(p);
+    }
+    DragFinish(hDrop);
+    if (paths.empty()) return;
+
+    LVHITTESTINFO ht = {};
+    ht.pt = pt;
+    int row = ListView_HitTest(lv, &ht);
+    if (lv == g_lvHot) {
+        Node* parent;
+        int pos;
+        HotTargetFromRow(row, parent, pos);
+        std::wstring lastId;
+        for (auto& p : paths) {
+            std::wstring id;
+            if (!InsertHotNode(parent, pos, false, BaseNameNoExt(p), p, id)) break;
+            pos++;
+            lastId = id;
+        }
+        if (!lastId.empty()) RefreshHot(lastId);
+    } else if (lv == g_lvKw) {
+        int n = (int)g_work.keywords.size();
+        int pos = (row >= 0 && row < n) ? row + 1 : n;
+        int last = -1;
+        for (auto& p : paths) {
+            Keyword k;
+            k.keyword = BaseNameNoExt(p);
+            if (k.keyword[0] >= L'0' && k.keyword[0] <= L'9') k.keyword = L"_" + k.keyword;  // 숫자 시작 금지
+            k.keyword = UniqueKeyword(k.keyword);
+            k.command = p;
+            g_work.keywords.insert(g_work.keywords.begin() + pos, k);
+            last = pos++;
+        }
+        RefreshKw(last);
+    }
+}
+
+// --- 리스트 우클릭 메뉴: 추가 / 삭제 / 즐겨찾기 ----------------------------------
+enum { CTX_ADD_ITEM = 3001, CTX_ADD_FOLDER, CTX_DELETE, CTX_FAV };
+
+static void ShowListContextMenu(HWND lv, LPARAM lp) {
+    const bool hot = (lv == g_lvHot);
+    POINT pt;
+    int sel;
+    if (GET_X_LPARAM(lp) == -1 && GET_Y_LPARAM(lp) == -1) {  // 키보드(메뉴 키 / Shift+F10)
+        sel = hot ? HotSel() : KwSel();
+        RECT rc = {};
+        if (sel >= 0) { ListView_GetItemRect(lv, sel, &rc, LVIR_LABEL); pt = {rc.left + S(8), rc.bottom}; }
+        else pt = {S(8), S(8)};
+        ClientToScreen(lv, &pt);
+    } else {
+        pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        POINT cp = pt;
+        ScreenToClient(lv, &cp);
+        LVHITTESTINFO ht = {};
+        ht.pt = cp;
+        sel = ListView_HitTest(lv, &ht);
+        if (sel >= 0) ListView_SetItemState(lv, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED)
+        else ListView_SetItemState(lv, -1, 0, LVIS_SELECTED);  // 빈 곳 우클릭: 선택 해제
+    }
+    bool fav = false;
+    if (sel >= 0) {
+        if (hot && sel < (int)g_hrows.size()) fav = g_hrows[sel].node->favorite;
+        else if (!hot && sel < (int)g_work.keywords.size()) fav = g_work.keywords[sel].favorite;
+    }
+    HMENU menu = CreatePopupMenu();
+    if (hot) {
+        AppendMenuW(menu, MF_STRING, CTX_ADD_ITEM, WTr(L"항목 추가", L"Add Item"));
+        AppendMenuW(menu, MF_STRING, CTX_ADD_FOLDER, WTr(L"폴더 추가", L"Add Folder"));
+    } else {
+        AppendMenuW(menu, MF_STRING, CTX_ADD_ITEM, WTr(L"항목 추가", L"Add Item"));
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const UINT en = (sel >= 0) ? MF_ENABLED : MF_GRAYED;
+    AppendMenuW(menu, MF_STRING | en, CTX_DELETE, WTr(L"삭제", L"Delete"));
+    AppendMenuW(menu, MF_STRING | en, CTX_FAV,
+                fav ? WTr(L"즐겨찾기 해제", L"Remove Favorite") : WTr(L"즐겨찾기 추가", L"Add Favorite"));
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hSettings, nullptr);
+    DestroyMenu(menu);
+    PostMessageW(g_hSettings, WM_NULL, 0, 0);
+    switch (cmd) {
+    case CTX_ADD_ITEM: if (hot) AddHot(false); else AddKw(); break;
+    case CTX_ADD_FOLDER: AddHot(true); break;
+    case CTX_DELETE: if (hot) DelHot(); else DelKw(); break;
+    case CTX_FAV: if (hot) ToggleHotFav(); else ToggleKwFav(); break;
+    }
 }
 
 // --- 단축키 단일 문자 입력 박스 (기존 값 지우지 않고 바로 덮어쓰기) ----------------
@@ -723,27 +823,29 @@ static bool CheckCommands(const Node& n, std::wstring& bad) {
     return true;
 }
 
-static void DoSave() {
+static bool CheckKeywords(std::wstring& bad) {
+    for (auto& k : g_work.keywords)
+        if (Trim(k.command).empty()) { bad = k.keyword; return false; }
+    return true;
+}
+
+// 프로그램 탭 입력값을 작업 사본(g_work)에 반영 (탭 이동 / 확인 공통). 잘못된 값이 있으면 안내 후 false
+static bool CollectProgramSettings() {
     CloseInlineEdit(true);
-    std::wstring bad;
-    if (!CheckCommands(g_work.root, bad)) {
-        MessageBoxW(g_hSettings, (L"명령이 비어 있는 핫키 항목이 있습니다: " + bad).c_str(), L"mkRun", MB_OK | MB_ICONWARNING);
-        return;
-    }
     UINT m, v;
     std::wstring hk = Trim(GetText(g_edHotkey));
     if (!ParseHotkey(hk, m, v)) {
         MessageBoxW(g_hSettings, L"글로벌 핫키가 올바르지 않습니다. (예: Alt+Q)", L"mkRun", MB_OK | MB_ICONWARNING);
-        return;
+        return false;
     }
     if (IsWindowsDefaultHotkey(m, v)) {
         MessageBoxW(g_hSettings, L"윈도우 기본 단축키와 겹치는 키는 사용할 수 없습니다.", L"mkRun", MB_OK | MB_ICONWARNING);
-        return;
+        return false;
     }
     std::wstring mhk = Trim(GetText(g_edMenuHotkey));
     if (mhk.size() != 1) {
         MessageBoxW(g_hSettings, L"메뉴 핫키 호출 키는 1글자로 입력해 주세요. (기본: 0)", L"mkRun", MB_OK | MB_ICONWARNING);
-        return;
+        return false;
     }
     std::wstring fhk = Trim(GetText(g_edFavHotkey));
     if (fhk.empty()) fhk = L"Tab";
@@ -753,6 +855,22 @@ static void DoSave() {
     g_work.globalHotkey = FormatHotkey(m, v);
     g_work.menuHotkey = mhk;
     g_work.favHotkey = fhk;
+    return true;
+}
+
+// [확인]: 작업 사본 전체를 검사한 뒤 적용하고 파일에 저장
+static bool ApplySettings() {
+    CloseInlineEdit(true);
+    std::wstring bad;
+    if (!CheckCommands(g_work.root, bad)) {
+        MessageBoxW(g_hSettings, (L"명령이 비어 있는 핫키 항목이 있습니다: " + bad).c_str(), L"mkRun", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    if (!CheckKeywords(bad)) {
+        MessageBoxW(g_hSettings, (L"명령이 비어 있는 키워드가 있습니다: " + bad).c_str(), L"mkRun", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    if (!CollectProgramSettings()) return false;
 
     HideLauncher();
     UnbindGlobalHotkey();
@@ -769,6 +887,7 @@ static void DoSave() {
     SetStartup(g_cfg.runOnStartup);
     CaptureOrigHotkeys(g_work.root);
     InvalidateRect(g_lvHot, nullptr, TRUE);
+    return true;
 }
 
 static void DoExport() {
@@ -876,42 +995,30 @@ static void BuildSettingsUI() {
     g_imlFavState = CreateFavStateImageList();
 
     // ---- 페이지 0: 메뉴 핫키 ----
-    g_lvHot = Mk(0, WC_LISTVIEWW, L"", LVST | LVS_SHAREIMAGELISTS, 18, 44, 514, 340, IDC_LVHOT);
+    g_lvHot = Mk(0, WC_LISTVIEWW, L"", LVST | LVS_SHAREIMAGELISTS, 18, 44, 514, 380, IDC_LVHOT);
     ListView_SetExtendedListViewStyle(g_lvHot, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
     g_imlHot = GetSystemSmallImageList();
     ListView_SetImageList(g_lvHot, g_imlHot, LVSIL_SMALL);
     if (g_imlFavState) ListView_SetImageList(g_lvHot, g_imlFavState, LVSIL_STATE);
     SetWindowSubclass(g_lvHot, LvScrollProc, 4, 0);
+    DragAcceptFiles(g_lvHot, TRUE);
     AddCol(g_lvHot, 0, WTr(L"항목", L"Item"), 230);
     AddCol(g_lvHot, 1, WTr(L"핫키", L"Key"), 54);
     AddCol(g_lvHot, 2, WTr(L"명령", L"Command"), 210);
-    Mk(0, L"STATIC", WTr(L"이름", L"Name"), SS_LEFT, 18, 400, 36, 20, 0);
-    g_edHName = Mk(0, L"EDIT", L"", EDST, 56, 396, 120, 24, IDC_EDHNAME, WS_EX_CLIENTEDGE);
-    Mk(0, L"STATIC", WTr(L"핫키", L"Key"), SS_LEFT, 184, 400, 32, 20, 0);
-    g_edHKey = Mk(0, L"EDIT", L"", EDST | ES_CENTER, 218, 396, 36, 24, IDC_EDHKEY, WS_EX_CLIENTEDGE);
-    SendMessageW(g_edHKey, EM_LIMITTEXT, 1, 0);
-    SetWindowSubclass(g_edHKey, SingleKeyEditProc, 6, 0);
-    Mk(0, L"STATIC", WTr(L"명령", L"Cmd"), SS_LEFT, 262, 400, 34, 20, 0);
-    g_edHCmd = Mk(0, L"EDIT", L"", EDST, 298, 396, 234, 24, IDC_EDHCMD, WS_EX_CLIENTEDGE | WS_EX_ACCEPTFILES);
-    SetWindowSubclass(g_edHCmd, CmdDropEditProc, 8, 0);
-    Mk(0, L"BUTTON", WTr(L"폴더 추가", L"Add Folder"), BTN, 18, 432, 90, 28, IDC_ADDFOLDER);
-    Mk(0, L"BUTTON", WTr(L"항목 추가", L"Add Item"), BTN, 114, 432, 90, 28, IDC_ADDITEM);
-
-    Mk(0, L"BUTTON", WTr(L"수정", L"Apply"), BTN, 250, 432, 90, 28, IDC_APPLYH);
+    Mk(0, L"BUTTON", WTr(L"항목 추가", L"Add Item"), BTN, 18, 432, 90, 28, IDC_ADDITEM);
+    Mk(0, L"BUTTON", WTr(L"폴더 추가", L"Add Folder"), BTN, 114, 432, 90, 28, IDC_ADDFOLDER);
     Mk(0, L"BUTTON", WTr(L"삭제", L"Delete"), BTN, 346, 432, 90, 28, IDC_DELH);
-    Mk(0, L"BUTTON", WTr(L"즐겨찾기", L"Favorite"), BTN, 442, 432, 90, 28, IDC_FAVHOT); 
+    Mk(0, L"BUTTON", WTr(L"즐겨찾기", L"Favorite"), BTN, 442, 432, 90, 28, IDC_FAVHOT);
 
     // ---- 페이지 1: 키워드 ----
-    g_lvKw = Mk(1, WC_LISTVIEWW, L"", LVST, 18, 44, 514, 340, IDC_LVKW);
+    g_lvKw = Mk(1, WC_LISTVIEWW, L"", LVST, 18, 44, 514, 380, IDC_LVKW);
     ListView_SetExtendedListViewStyle(g_lvKw, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
     if (g_imlFavState) ListView_SetImageList(g_lvKw, g_imlFavState, LVSIL_STATE);
     SetWindowSubclass(g_lvKw, LvScrollProc, 5, 0);
+    DragAcceptFiles(g_lvKw, TRUE);
     AddCol(g_lvKw, 0, WTr(L"키워드", L"Keyword"), 150);
     AddCol(g_lvKw, 1, WTr(L"명령", L"Command"), 344);
-    g_edKwK = Mk(1, L"EDIT", L"", EDST, 18, 396, 150, 24, IDC_EDKWK, WS_EX_CLIENTEDGE);
-    g_edKwC = Mk(1, L"EDIT", L"", EDST, 176, 396, 356, 24, IDC_EDKWC, WS_EX_CLIENTEDGE | WS_EX_ACCEPTFILES);
-    SetWindowSubclass(g_edKwC, CmdDropEditProc, 9, 0);
-    Mk(1, L"BUTTON", WTr(L"수정", L"Modify"), BTN, 250, 432, 90, 28, IDC_KWMOD);
+    Mk(1, L"BUTTON", WTr(L"항목 추가", L"Add Item"), BTN, 18, 432, 90, 28, IDC_KWADD);
     Mk(1, L"BUTTON", WTr(L"삭제", L"Delete"), BTN, 346, 432, 90, 28, IDC_KWDEL);
     Mk(1, L"BUTTON", WTr(L"즐겨찾기", L"Favorite"), BTN, 442, 432, 90, 28, IDC_KWFAV);
 
@@ -964,16 +1071,20 @@ static void BuildSettingsUI() {
         L"• 즐겨찾기 호출 키(기본: Tab)를 누르면 즐겨찾기 목록이 열립니다.\r\n"
         L"• ESC 또는 최상위에서 ← / Backspace를 누르면 메뉴가 닫힙니다.\r\n"
         L"• 트레이 아이콘 우클릭으로 설정 창 열기 및 종료가 가능합니다.\r\n\r\n"
+        L"[설정 창]\r\n"
+        L"• 확인: 저장하고 닫기 / 취소: 변경 사항을 버리고 닫기\r\n"
+        L"• 목록에서 우클릭하면 추가 / 삭제 / 즐겨찾기 메뉴가 열립니다.\r\n\r\n"
         L"[메뉴 핫키]\r\n"
-        L"• 선택한 폴더의 하위에 추가됩니다. (선택 없음 → 최상위, 항목 선택 → 같은 레벨)\r\n"
-        L"• 핫키를 비우고 추가하면 1~9, 0, a~z 순으로 자동 배정됩니다.\r\n"
-        L"• 명령 입력란에 파일이나 폴더를 드래그앤드롭하면 경로가 자동 입력됩니다.\r\n"
-        L"• 셀 더블클릭 또는 F2로 직접 수정, Delete 키로 삭제, 드래그로 순서/폴더 이동이 가능합니다.\r\n"
+        L"• 항목 추가/폴더 추가: 이름 New 로 추가되고 바로 이름 편집이 시작됩니다. 핫키는 위 항목의 다음 키로 자동 배정됩니다.\r\n"
+        L"• 추가 위치: 폴더 선택 → 그 하위 / 항목 선택 → 바로 아래(같은 레벨) / 선택 없음 → 최상위 맨 끝\r\n"
+        L"• 셀 더블클릭 또는 F2로 직접 수정(Tab / Shift+Tab: 다음/이전 칸), Insert 키로 추가, Delete 키로 삭제, 드래그로 순서/폴더 이동이 가능합니다.\r\n"
+        L"• 파일이나 폴더를 목록에 끌어다 놓으면 이름과 경로가 채워진 항목이 추가됩니다.\r\n"
         L"• 폴더 이름 1열 더블클릭 또는 ← / → 키로 폴더를 접고 펼칠 수 있습니다.\r\n\r\n"
         L"[키워드]\r\n"
+        L"• 항목 추가: 키워드 New 가 추가되고 바로 편집이 시작됩니다.\r\n"
         L"• 키워드의 첫 글자는 숫자로 시작할 수 없습니다.\r\n"
-        L"• 명령 입력란에 파일이나 폴더를 드래그앤드롭하면 경로가 자동 입력됩니다.\r\n"
-        L"• 셀 더블클릭/F2로 수정, Delete 키로 삭제, 드래그로 순서 변경이 가능합니다.\r\n"
+        L"• 셀 더블클릭 또는 F2로 수정(Tab: 다음 칸), Insert 키로 추가, Delete 키로 삭제, 드래그로 순서 변경이 가능합니다.\r\n"
+        L"• 파일이나 폴더를 목록에 끌어다 놓으면 키워드(파일명)와 경로가 채워진 항목이 추가됩니다. 숫자로 시작하면 앞에 _ 가 붙습니다.\r\n"
         L"• 명령 예: chrome.exe, C:\\Tools\\app.exe -arg, https://example.com";
     const wchar_t* helpEn =
         L"[Basic Usage]\r\n"
@@ -983,23 +1094,27 @@ static void BuildSettingsUI() {
         L"• Press the Favorites Trigger Key (default: Tab) to toggle the favorites list.\r\n"
         L"• Press ESC or Left/Backspace at the root menu to close and reset.\r\n"
         L"• Right-click the tray icon to open Settings or exit mkRun.\r\n\r\n"
+        L"[Settings Window]\r\n"
+        L"• OK saves and closes / Cancel discards changes and closes.\r\n"
+        L"• Right-click a list to open the Add / Delete / Favorite menu.\r\n\r\n"
         L"[Menu Hotkeys]\r\n"
-        L"• New items are added under the selected folder (or at the same level for items).\r\n"
-        L"• Leave Key empty to auto-assign in order: 1-9, 0, then a-z.\r\n"
-        L"• Drag and drop a file or folder into the Command box to fill its path.\r\n"
-        L"• Double-click or press F2 to edit inline, Delete to remove, drag to reorder/move.\r\n"
+        L"• Add Item / Add Folder: created as \"New\" and its name is edited right away. The key is auto-assigned as the next key after the item above.\r\n"
+        L"• Placement: folder selected -> inside it / item selected -> right below it / nothing selected -> end of the top level\r\n"
+        L"• Double-click a cell or press F2 to edit inline (Tab / Shift+Tab: next/previous cell), Insert to add, Delete to remove, drag to reorder/move.\r\n"
+        L"• Drop files or folders onto the list to add items filled with their name and path.\r\n"
         L"• Double-click a folder name or press Left/Right to collapse/expand.\r\n\r\n"
         L"[Keywords]\r\n"
+        L"• Add Item: a keyword \"New\" is created and edited right away.\r\n"
         L"• Keywords cannot start with a digit.\r\n"
-        L"• Drag and drop a file or folder into the Command box to fill its path.\r\n"
-        L"• Double-click or press F2 to edit inline, Delete to remove, drag to reorder.\r\n"
+        L"• Double-click a cell or press F2 to edit inline (Tab: next cell), Insert to add, Delete to remove, drag to reorder.\r\n"
+        L"• Drop files or folders onto the list to add keywords (file name) with their path. A leading digit gets a _ prefix.\r\n"
         L"• Examples: chrome.exe, C:\\Tools\\app.exe -arg, https://example.com";
     Mk(3, L"EDIT", WTr(helpKo, helpEn), WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
        18, 44, 514, 424, IDC_EDHELP);
 
     // ---- 공통 하단 버튼 ----
-    Mk(-1, L"BUTTON", WTr(L"저장", L"Save"), BTN | WS_VISIBLE, 350, 482, 90, 28, IDC_SAVE);
-    Mk(-1, L"BUTTON", WTr(L"닫기", L"Close"), BTN | WS_VISIBLE, 452, 482, 90, 28, IDC_CLOSE);
+    Mk(-1, L"BUTTON", WTr(L"확인", L"OK"), BTN | WS_VISIBLE, 350, 482, 90, 28, IDC_OK);
+    Mk(-1, L"BUTTON", WTr(L"취소", L"Cancel"), BTN | WS_VISIBLE, 452, 482, 90, 28, IDC_CANCEL);
 
     // 글꼴 적용
     EnumChildWindows(g_hSettings, [](HWND c, LPARAM) -> BOOL { SendMessageW(c, WM_SETFONT, (WPARAM)g_fontUI, TRUE); return TRUE; }, 0);
@@ -1024,15 +1139,13 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COMMAND:
         switch (LOWORD(w)) {
-        case IDC_SAVE: DoSave(); break;
-        case IDC_CLOSE: DestroyWindow(h); break;
-        case IDC_ADDFOLDER: AddHot(true); break;
+        case IDC_OK: if (ApplySettings()) DestroyWindow(h); break;   // 저장 후 닫기
+        case IDC_CANCEL: DestroyWindow(h); break;                     // 변경 사항을 버리고 닫기
         case IDC_ADDITEM: AddHot(false); break;
-        case IDC_APPLYH: ApplyHot(); break;
+        case IDC_ADDFOLDER: AddHot(true); break;
         case IDC_DELH: DelHot(); break;
         case IDC_FAVHOT: ToggleHotFav(); break;
         case IDC_KWADD: AddKw(); break;
-        case IDC_KWMOD: ModKw(); break;
         case IDC_KWDEL: DelKw(); break;
         case IDC_KWFAV: ToggleKwFav(); break;
         case IDC_EXPORT: DoExport(); break;
@@ -1060,28 +1173,15 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     }
-    case WM_CTLCOLOREDIT: {
-        HWND ed = (HWND)l;
-        if ((g_flashCount % 2 == 1) && ((ed == g_edHName && g_flashName) || (ed == g_edHCmd && g_flashCmd))) {
-            SetBkColor((HDC)w, RGB(255, 190, 190));
-            return (LRESULT)g_flashBrush;
-        }
+    case WM_CONTEXTMENU: {
+        HWND src = (HWND)w;
+        if (src == g_lvHot || src == g_lvKw) { ShowListContextMenu(src, l); return 0; }
         break;
     }
-    case WM_TIMER:
-        if (w == IDT_FLASH) {
-            g_flashCount--;
-            if (g_flashName) InvalidateRect(g_edHName, nullptr, TRUE);
-            if (g_flashCmd) InvalidateRect(g_edHCmd, nullptr, TRUE);
-            if (g_flashCount <= 0) {
-                KillTimer(h, IDT_FLASH);
-                g_flashName = g_flashCmd = false;
-            }
-            return 0;
-        }
-        break;
     case WM_NOTIFY: {
         NMHDR* nh = (NMHDR*)l;
+        if (nh->idFrom == IDC_TAB && nh->code == TCN_SELCHANGING)
+            return CollectProgramSettings() ? FALSE : TRUE;  // 탭 이동 전 입력값 반영 (잘못된 값이면 이동 취소)
         if (nh->idFrom == IDC_TAB && nh->code == TCN_SELCHANGE) SwitchTab(TabCtrl_GetCurSel(g_hTab));
         else if (nh->idFrom == IDC_LVHOT) {
             if (nh->code == NM_CUSTOMDRAW) {
@@ -1104,8 +1204,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     int ix = GetCommandIconIndex(n->command, n->folder);
                     di->item.iImage = ix >= 0 ? ix : I_IMAGENONE;
                 }
-            } else if (nh->code == LVN_ITEMCHANGED && !g_refreshing) LoadHotEdits();
-            else if (nh->code == NM_DBLCLK) {
+            } else if (nh->code == NM_DBLCLK) {
                 NMITEMACTIVATE* nm = (NMITEMACTIVATE*)l;
                 if (nm->iItem >= 0 && nm->iItem < (int)g_hrows.size()) {
                     if (nm->iSubItem == 0 && g_hrows[nm->iItem].node->folder) ToggleHot(nm->iItem, -1);
@@ -1125,11 +1224,11 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (vk == VK_RIGHT) ToggleHot(HotSel(), 1);
                 else if (vk == VK_LEFT) ToggleHot(HotSel(), 0);
                 else if (vk == VK_F2) StartInlineEdit(g_lvHot, HotSel(), 0);
+                else if (vk == VK_INSERT) AddHot(false);
                 else if (vk == VK_DELETE) DelHot();
             }
         } else if (nh->idFrom == IDC_LVKW) {
-            if (nh->code == LVN_ITEMCHANGED && !g_refreshing) LoadKwEdits();
-            else if (nh->code == NM_DBLCLK) {
+            if (nh->code == NM_DBLCLK) {
                 NMITEMACTIVATE* nm = (NMITEMACTIVATE*)l;
                 if (nm->iItem >= 0) StartInlineEdit(g_lvKw, nm->iItem, nm->iSubItem);
             } else if (nh->code == LVN_BEGINDRAG) {
@@ -1144,6 +1243,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             } else if (nh->code == LVN_KEYDOWN) {
                 WORD vk = ((NMLVKEYDOWN*)l)->wVKey;
                 if (vk == VK_F2) StartInlineEdit(g_lvKw, KwSel(), 0);
+                else if (vk == VK_INSERT) AddKw();
                 else if (vk == VK_DELETE) DelKw();
             }
         }
@@ -1155,9 +1255,6 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_DESTROY:
         EndDrag(false);
-        KillTimer(h, IDT_FLASH);
-        g_flashName = g_flashCmd = false; g_flashCount = 0;
-        if (g_flashBrush) { DeleteObject(g_flashBrush); g_flashBrush = nullptr; }
         g_edInline = nullptr; g_inlineLv = nullptr; g_inlineRow = -1; g_inlineCol = -1; g_inlineBusy = false;
         SetHotkeyCaptureMode(false);
         g_imlHot = nullptr;
@@ -1173,7 +1270,8 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 void OpenSettings(int tab) {
     HideLauncher();
-    if (!g_hSettings) {
+    const bool existed = (g_hSettings != nullptr);
+    if (!existed) {
         if (!g_keepWork) { g_work = g_cfg; CaptureOrigHotkeys(g_work.root); }
         POINT pt; GetCursorPos(&pt);
         MONITORINFO mi = {sizeof(mi)};
@@ -1186,11 +1284,14 @@ void OpenSettings(int tab) {
         CreateWindowExW(0, L"mkRunSettings", WTr(L"mkRun 설정", L"mkRun Settings"), style, x, y, w, h, nullptr, nullptr, g_hInst, nullptr);
     }
     if (!g_hSettings) return;
+    // 이미 열려 있는 상태에서 다른 탭으로 옮길 때도 입력값 반영 (잘못된 값이면 현재 탭 유지)
+    if (existed && TabCtrl_GetCurSel(g_hTab) != tab && !CollectProgramSettings()) tab = TabCtrl_GetCurSel(g_hTab);
     TabCtrl_SetCurSel(g_hTab, tab);
     SwitchTab(tab);
     ShowWindow(g_hSettings, IsIconic(g_hSettings) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g_hSettings);
-    if (tab == 1) SetFocus(g_edKwK);
+    if (tab == 0) SetFocus(g_lvHot);
+    else if (tab == 1) SetFocus(g_lvKw);
 }
 
 
