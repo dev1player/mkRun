@@ -497,6 +497,55 @@ static bool IsDescendant(const Node* anc, const Node* target) {
     return false;
 }
 
+static Node* FindParentNode(Node& root, Node* target) {
+    for (auto& c : root.children) {
+        if (&c == target) return &root;
+        if (c.folder) {
+            if (Node* p = FindParentNode(c, target)) return p;
+        }
+    }
+    return nullptr;
+}
+
+static void MoveHotStep(int dir /* -1: 위로, +1: 아래로 */) {
+    int i = HotSel();
+    if (i < 0 || i >= (int)g_hrows.size()) return;
+    HRow cur = g_hrows[i];
+    int curPos = IndexInParent(cur.parent, cur.node);
+    if (curPos < 0) return;
+    std::wstring movedId = cur.node->id;
+
+    int newPos = curPos + dir;
+    if (newPos >= 0 && newPos < (int)cur.parent->children.size()) {
+        std::swap(cur.parent->children[curPos], cur.parent->children[newPos]);
+        RefreshHot(movedId);
+        return;
+    }
+
+    // 같은 뎁스 경계: 상위(부모)와 동등한 계층으로 이동
+    if (cur.parent == &g_work.root) return;
+    Node* grandParent = FindParentNode(g_work.root, cur.parent);
+    if (!grandParent) return;
+    int parentPos = IndexInParent(grandParent, cur.parent);
+    if (parentPos < 0) return;
+
+    std::wstring hk = cur.node->hotkey;
+    if (HotkeyUsed(grandParent, hk, nullptr)) {
+        hk = AutoHotkey(grandParent);
+        if (hk.empty()) {
+            MessageBoxW(g_hSettings, L"대상 폴더(뎁스)에 빈 핫키가 없어 이동할 수 없습니다.", L"mkRun", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+
+    Node moved = *cur.node;
+    moved.hotkey = hk;
+    cur.parent->children.erase(cur.parent->children.begin() + curPos);
+    int insertPos = (dir < 0) ? parentPos : parentPos + 1;
+    grandParent->children.insert(grandParent->children.begin() + insertPos, moved);
+    RefreshHot(movedId);
+}
+
 static void MoveHotRow(int srcIdx, int dstIdx) {
     if (srcIdx < 0 || srcIdx >= (int)g_hrows.size() || srcIdx == dstIdx) return;
     HRow src = g_hrows[srcIdx];
@@ -686,7 +735,7 @@ static void DropFilesOnList(HWND lv, HDROP hDrop) {
 }
 
 // --- 리스트 우클릭 메뉴: 추가 / 삭제 / 즐겨찾기 ----------------------------------
-enum { CTX_ADD_ITEM = 3001, CTX_ADD_FOLDER, CTX_DELETE, CTX_FAV };
+enum { CTX_ADD_ITEM = 3001, CTX_ADD_FOLDER, CTX_UP, CTX_DOWN, CTX_DELETE, CTX_FAV };
 
 static void ShowListContextMenu(HWND lv, LPARAM lp) {
     const bool hot = (lv == g_lvHot);
@@ -722,6 +771,10 @@ static void ShowListContextMenu(HWND lv, LPARAM lp) {
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     const UINT en = (sel >= 0) ? MF_ENABLED : MF_GRAYED;
+    if (hot) {
+        AppendMenuW(menu, MF_STRING | en, CTX_UP, WTr(L"위로", L"Move Up"));
+        AppendMenuW(menu, MF_STRING | en, CTX_DOWN, WTr(L"아래로", L"Move Down"));
+    }
     AppendMenuW(menu, MF_STRING | en, CTX_DELETE, WTr(L"삭제", L"Delete"));
     AppendMenuW(menu, MF_STRING | en, CTX_FAV,
                 fav ? WTr(L"즐겨찾기 해제", L"Remove Favorite") : WTr(L"즐겨찾기 추가", L"Add Favorite"));
@@ -731,6 +784,8 @@ static void ShowListContextMenu(HWND lv, LPARAM lp) {
     switch (cmd) {
     case CTX_ADD_ITEM: if (hot) AddHot(false); else AddKw(); break;
     case CTX_ADD_FOLDER: AddHot(true); break;
+    case CTX_UP: MoveHotStep(-1); break;
+    case CTX_DOWN: MoveHotStep(1); break;
     case CTX_DELETE: if (hot) DelHot(); else DelKw(); break;
     case CTX_FAV: if (hot) ToggleHotFav(); else ToggleKwFav(); break;
     }
@@ -1007,6 +1062,8 @@ static void BuildSettingsUI() {
     AddCol(g_lvHot, 2, WTr(L"명령", L"Command"), 210);
     Mk(0, L"BUTTON", WTr(L"항목 추가", L"Add Item"), BTN, 18, 432, 90, 28, IDC_ADDITEM);
     Mk(0, L"BUTTON", WTr(L"폴더 추가", L"Add Folder"), BTN, 114, 432, 90, 28, IDC_ADDFOLDER);
+    Mk(0, L"BUTTON", L"▲", BTN, 278, 432, 28, 28, IDC_HOTUP);
+    Mk(0, L"BUTTON", L"▼", BTN, 312, 432, 28, 28, IDC_HOTDOWN);
     Mk(0, L"BUTTON", WTr(L"삭제", L"Delete"), BTN, 346, 432, 90, 28, IDC_DELH);
     Mk(0, L"BUTTON", WTr(L"즐겨찾기", L"Favorite"), BTN, 442, 432, 90, 28, IDC_FAVHOT);
 
@@ -1143,6 +1200,8 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case IDC_CANCEL: DestroyWindow(h); break;                     // 변경 사항을 버리고 닫기
         case IDC_ADDITEM: AddHot(false); break;
         case IDC_ADDFOLDER: AddHot(true); break;
+        case IDC_HOTUP: MoveHotStep(-1); break;
+        case IDC_HOTDOWN: MoveHotStep(1); break;
         case IDC_DELH: DelHot(); break;
         case IDC_FAVHOT: ToggleHotFav(); break;
         case IDC_KWADD: AddKw(); break;
